@@ -3,7 +3,7 @@ use flash_lso::AMFResult;
 use flash_lso::amf3::custom_encoder::CustomDecoder;
 use flash_lso::errors::Error;
 use flash_lso::read::Reader;
-use flash_lso::types::{Element, Value};
+use flash_lso::types::{Element, ObjectId, ObjectValue, Value};
 use nom::error::ErrorKind;
 // #[cfg(test)]
 // use pretty_assertions::assert_eq;
@@ -505,5 +505,187 @@ pub fn test_externalizable_object_back_reference() {
     assert!(
         matches!(second, Value::Amf3ObjectReference(x) if x.0 == 0),
         "back-ref should resolve to Custom, got {second:?}"
+    );
+}
+
+#[test]
+pub fn test_amf0_shared_inner_object() {
+    // Object { first: Object { name: "shared" }, second: Reference(1) }.
+    let data = include_bytes!("./amf/amf0-shared-inner-object.amf");
+    let (_, obj) = flash_lso::amf0::read::AMF0Decoder::default()
+        .parse_single_element(data)
+        .expect("Failed to parse object");
+
+    let Value::Object { data, .. } = &obj else {
+        panic!("expected Object, got {obj:?}");
+    };
+
+    let first = &data
+        .elements
+        .iter()
+        .find(|e| e.name == "first")
+        .unwrap()
+        .value;
+    let second = &data
+        .elements
+        .iter()
+        .find(|e| e.name == "second")
+        .unwrap()
+        .value;
+
+    let Value::Object { id, .. } = first else {
+        panic!("expected inner Object, got {first:?}");
+    };
+
+    assert_eq!(*second, Value::Amf3ObjectReference(*id));
+    assert_ne!(*id, flash_lso::types::ObjectId::INVALID);
+}
+
+#[test]
+pub fn test_amf0_self_referential_object() {
+    // Object { child: Object { back: Reference(0) } } where Reference(0) resolves to the outer.
+    let data = include_bytes!("./amf/amf0-self-referential-object.amf");
+    let (_, obj) = flash_lso::amf0::read::AMF0Decoder::default()
+        .parse_single_element(data)
+        .expect("Failed to parse object");
+
+    let Value::Object { id: outer_id, data } = &obj else {
+        panic!("expected Object, got {obj:?}");
+    };
+
+    let child = &data
+        .elements
+        .iter()
+        .find(|e| e.name == "child")
+        .unwrap()
+        .value;
+
+    let Value::Object {
+        data: child_data, ..
+    } = child
+    else {
+        panic!("expected child Object, got {child:?}");
+    };
+
+    let back = &child_data
+        .elements
+        .iter()
+        .find(|e| e.name == "back")
+        .unwrap()
+        .value;
+
+    assert_eq!(*back, Value::Amf3ObjectReference(*outer_id));
+}
+
+#[test]
+pub fn test_amf0_reference_out_of_range() {
+    // Object { x: Reference(5) } with no prior complex values — index 5 is out of range.
+    let data = include_bytes!("./amf/amf0-reference-out-of-range.amf");
+    let (_, obj) = flash_lso::amf0::read::AMF0Decoder::default()
+        .parse_single_element(data)
+        .expect("Failed to parse object");
+
+    let Value::Object { data, .. } = &obj else {
+        panic!("expected Object, got {obj:?}");
+    };
+
+    let x = &data.elements.iter().find(|e| e.name == "x").unwrap().value;
+
+    assert!(
+        matches!(x, Value::Reference(r) if r.index() == 5),
+        "expected raw Reference fallback, got {x:?}"
+    );
+}
+
+#[test]
+pub fn test_amf0_date_reference() {
+    // ECMAArray [Date, Object { x: 1 }, Reference(1)]:
+    // Flash Player counts Dates as referenceable (ruffle-rs/ruffle#25224), so Reference(1) resolves
+    // to the Date.
+    let data = include_bytes!("./amf/amf0-date-reference.amf");
+    let (_, obj) = flash_lso::amf0::read::AMF0Decoder::default()
+        .parse_single_element(data)
+        .expect("Failed to parse object");
+
+    let Value::ECMAArray { data, .. } = &obj else {
+        panic!("expected ECMAArray, got {obj:?}");
+    };
+
+    let Value::Date { id, .. } = data.elements.iter().find(|e| e.name == "0").unwrap().value else {
+        panic!("expected Date, got {obj:?}");
+    };
+
+    let Value::Amf3ObjectReference(ref_id) =
+        data.elements.iter().find(|e| e.name == "2").unwrap().value
+    else {
+        panic!("expected Amf3ObjectReference, got {obj:?}");
+    };
+
+    assert_eq!(
+        id, ref_id,
+        "Date and reference to it should have the same id"
+    );
+}
+
+fn make_object(id: ObjectId) -> Value {
+    Value::Object {
+        id,
+        data: ObjectValue {
+            elements: vec![Element::new("x", Value::Number(1.0))],
+            class_definition: None,
+        },
+    }
+}
+
+#[test]
+pub fn test_amf0_write_invalid_id_consumes_slot() {
+    // A value without an id still takes a reference slot: outer 0, a 1, b 2, so c is written as
+    // Reference(2).
+    let outer = Value::Object {
+        id: ObjectId(1),
+        data: ObjectValue {
+            elements: vec![
+                Element::new("a", make_object(ObjectId::INVALID)),
+                Element::new("b", make_object(ObjectId(5))),
+                Element::new("c", Value::Amf3ObjectReference(ObjectId(5))),
+            ],
+            class_definition: None,
+        },
+    };
+
+    let mut buf = Vec::new();
+
+    flash_lso::amf0::write::write_single_value(&mut buf, &outer).expect("Failed to write tree");
+
+    assert!(
+        buf.windows(3).any(|w| w == [0x07, 0x00, 0x02]),
+        "expected Reference(2) (07 00 02) in {buf:?}"
+    );
+}
+
+#[test]
+pub fn test_amf0_write_duplicate_value_consumes_slot() {
+    // A value with the same id written a second time should still consume a slot, so d is
+    // Reference(3).
+    let outer = Value::Object {
+        id: ObjectId(1),
+        data: ObjectValue {
+            elements: vec![
+                Element::new("a", make_object(ObjectId(5))),
+                Element::new("b", make_object(ObjectId(5))),
+                Element::new("c", make_object(ObjectId(6))),
+                Element::new("d", Value::Amf3ObjectReference(ObjectId(6))),
+            ],
+            class_definition: None,
+        },
+    };
+
+    let mut buf = Vec::new();
+
+    flash_lso::amf0::write::write_single_value(&mut buf, &outer).expect("Failed to write tree");
+
+    assert!(
+        buf.windows(3).any(|w| w == [0x07, 0x00, 0x03]),
+        "expected Reference(3) (07 00 03) in {buf:?}"
     );
 }
