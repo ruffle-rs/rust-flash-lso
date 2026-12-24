@@ -20,7 +20,7 @@ serde = { version = "=1.0.230", optional = true, features = ["derive", "rc"] }
 
 [dev-dependencies]
 #pretty_assertions = "=1.4.1"
-serde_json = "=1.0.154"
+serde_json = "=1.0.157"
 criterion = "=0.8.2"
 
 [[bench]]
